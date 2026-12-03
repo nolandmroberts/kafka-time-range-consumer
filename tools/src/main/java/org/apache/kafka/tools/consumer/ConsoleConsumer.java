@@ -43,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 
@@ -52,7 +53,6 @@ import java.util.regex.Pattern;
 public class ConsoleConsumer {
 
     private static final Logger LOG = LoggerFactory.getLogger(ConsoleConsumer.class);
-    private static final CountDownLatch SHUTDOWN_LATCH = new CountDownLatch(1);
 
     static int messageCount = 0;
 
@@ -72,10 +72,15 @@ public class ConsoleConsumer {
     public static void run(ConsoleConsumerOptions opts) {
         messageCount = 0;
         Consumer<byte[], byte[]> consumer = new KafkaConsumer<>(opts.consumerProps(), new ByteArrayDeserializer(), new ByteArrayDeserializer());
+        CountDownLatch shutdownLatch = new CountDownLatch(1);
+        if (opts.timestampRange().isPresent()) {
+            runTimestampRange(opts, consumer, shutdownLatch);
+            return;
+        }
         maybePrintConsumerProtocolMessage(opts);
         ConsumerWrapper consumerWrapper = new ConsumerWrapper(opts, consumer);
 
-        addShutdownHook(consumerWrapper, opts);
+        addShutdownHook(consumer, opts, shutdownLatch);
 
         try {
             process(opts.maxMessages(), opts.formatter(), consumerWrapper, System.out, opts.skipMessageOnError());
@@ -84,15 +89,28 @@ public class ConsoleConsumer {
             opts.formatter().close();
             reportRecordCount();
 
-            SHUTDOWN_LATCH.countDown();
+            shutdownLatch.countDown();
         }
     }
 
-    static void addShutdownHook(ConsumerWrapper consumer, ConsoleConsumerOptions conf) {
+    private static void runTimestampRange(ConsoleConsumerOptions opts, Consumer<byte[], byte[]> consumer, CountDownLatch shutdownLatch) {
+        try (MessageFormatter formatter = opts.formatter(); consumer) {
+            addShutdownHook(consumer, opts, shutdownLatch);
+            TimestampRangeReader reader = new TimestampRangeReader(opts, consumer);
+            process(opts.maxMessages(), formatter, reader::receive, System.out, opts.skipMessageOnError());
+        } catch (WakeupException e) {
+            LOG.trace("Caught WakeupException because consumer is shutdown, ignore and terminate.");
+        } finally {
+            reportRecordCount();
+            shutdownLatch.countDown();
+        }
+    }
+
+    private static void addShutdownHook(Consumer<byte[], byte[]> consumer, ConsoleConsumerOptions conf, CountDownLatch shutdownLatch) {
         Exit.addShutdownHook("consumer-shutdown-hook", () -> {
             try {
                 consumer.wakeup();
-                SHUTDOWN_LATCH.await();
+                shutdownLatch.await();
             } catch (Throwable t) {
                 LOG.error("Exception while running shutdown hook: ", t);
             }
@@ -103,17 +121,23 @@ public class ConsoleConsumer {
     }
 
     static void process(int maxMessages, MessageFormatter formatter, ConsumerWrapper consumer, PrintStream output, boolean skipMessageOnError) {
-        while (messageCount < maxMessages || maxMessages == -1) {
-            ConsumerRecord<byte[], byte[]> msg;
+        process(maxMessages, formatter, () -> {
             try {
-                msg = consumer.receive();
+                return consumer.receive();
             } catch (WakeupException we) {
                 LOG.trace("Caught WakeupException because consumer is shutdown, ignore and terminate.");
-                // Consumer will be closed
-                return;
             } catch (Throwable t) {
                 LOG.error("Error processing message, terminating consumer process: ", t);
-                // Consumer will be closed
+            }
+            return null;
+        }, output, skipMessageOnError);
+    }
+
+    private static void process(int maxMessages, MessageFormatter formatter, Supplier<ConsumerRecord<byte[], byte[]>> receive,
+                                PrintStream output, boolean skipMessageOnError) {
+        while (messageCount < maxMessages || maxMessages == -1) {
+            ConsumerRecord<byte[], byte[]> msg = receive.get();
+            if (msg == null) {
                 return;
             }
             messageCount += 1;
@@ -217,10 +241,6 @@ public class ConsoleConsumer {
                 }
             }
             return recordIter.next();
-        }
-
-        void wakeup() {
-            this.consumer.wakeup();
         }
 
         void cleanup() {
