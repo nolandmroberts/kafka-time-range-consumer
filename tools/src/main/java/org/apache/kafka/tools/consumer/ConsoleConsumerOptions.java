@@ -274,6 +274,9 @@ public final class ConsoleConsumerOptions extends CommandDefaultOptions {
         if (hasFrom != hasTo) {
             CommandLineUtils.printUsageAndExit(parser, "Options --from-timestamp and --to-timestamp must be specified together.");
         }
+        if (options.valuesOf(fromTimestampOpt).size() > 1 || options.valuesOf(toTimestampOpt).size() > 1) {
+            CommandLineUtils.printUsageAndExit(parser, "Options --from-timestamp and --to-timestamp must each be specified once.");
+        }
         if (!options.has(topicOpt) || options.has(includeOpt) || options.has(offsetOpt) || fromBeginning()) {
             CommandLineUtils.printUsageAndExit(parser,
                 "Timestamp ranges require --topic and cannot be used with --include, --offset, or --from-beginning.");

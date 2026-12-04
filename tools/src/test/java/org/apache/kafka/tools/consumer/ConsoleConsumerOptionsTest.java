@@ -128,6 +128,12 @@ public class ConsoleConsumerOptionsTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"--from-timestamp", "--to-timestamp"})
+    public void shouldRejectARepeatedTimestampBound(String flag) {
+        assertInvalidTimestampArgs("must each be specified once", rangeArgs(flag, "2026-12-03T05:00:00Z"));
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"not-a-timestamp", "2026-12-02T19:00:00", "2026-02-30T00:00:00Z",
         "2026-12-02T19:00:00.Z", "2026-12-02T19:00:00.1234Z", "2026-12-02T19:00:00.1230Z",
         "1969-12-31T23:59:59.999Z", "2026-12-03T00:00:00+01:99", "+999999999-12-31T23:59:59Z"})
