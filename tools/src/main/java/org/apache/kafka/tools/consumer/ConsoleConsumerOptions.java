@@ -25,6 +25,12 @@ import org.apache.kafka.server.util.CommandDefaultOptions;
 import org.apache.kafka.server.util.CommandLineUtils;
 
 import java.io.IOException;
+import java.time.DateTimeException;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.ResolverStyle;
+import java.time.temporal.ChronoField;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
@@ -42,11 +48,24 @@ import joptsimple.OptionSpec;
 public final class ConsoleConsumerOptions extends CommandDefaultOptions {
 
     private static final Random RANDOM = new Random();
+    private static final DateTimeFormatter RANGE_TIMESTAMP_FORMAT = new DateTimeFormatterBuilder()
+        .parseCaseInsensitive()
+        .append(DateTimeFormatter.ISO_LOCAL_DATE)
+        .appendLiteral('T')
+        .appendPattern("HH:mm")
+        .optionalStart().appendPattern(":ss")
+        .optionalStart().appendFraction(ChronoField.NANO_OF_SECOND, 1, 3, true).optionalEnd()
+        .optionalEnd()
+        .appendOffset("+HH:mm", "Z")
+        .toFormatter(Locale.ROOT)
+        .withResolverStyle(ResolverStyle.STRICT);
 
     private final OptionSpec<String> topicOpt;
     private final OptionSpec<String> includeOpt;
     private final OptionSpec<Integer> partitionIdOpt;
     private final OptionSpec<String> offsetOpt;
+    private final OptionSpec<String> fromTimestampOpt;
+    private final OptionSpec<String> toTimestampOpt;
     private final OptionSpec<String> messageFormatterOpt;
     @Deprecated(since = "4.2", forRemoval = true)
     private final OptionSpec<String> messageFormatterArgOptDeprecated;
@@ -64,6 +83,7 @@ public final class ConsoleConsumerOptions extends CommandDefaultOptions {
     private final OptionSpec<String> groupIdOpt;
 
     private final Properties consumerProps;
+    private final Optional<TimestampRange> timestampRange;
     private final long offset;
     private final long timeoutMs;
     private final MessageFormatter formatter;
@@ -81,7 +101,7 @@ public final class ConsoleConsumerOptions extends CommandDefaultOptions {
                 .describedAs("Java regex (String)")
                 .ofType(String.class);
         partitionIdOpt = parser.accepts("partition",
-                        "The partition to consume from. Consumption starts from the end of the partition unless '--offset' is specified.")
+                        "The partition to consume from. Consumption starts from the end of the partition unless a starting offset or timestamp range is specified.")
                 .withRequiredArg()
                 .describedAs("partition")
                 .ofType(Integer.class);
@@ -90,6 +110,10 @@ public final class ConsoleConsumerOptions extends CommandDefaultOptions {
                 .describedAs("consume offset")
                 .ofType(String.class)
                 .defaultsTo("latest");
+        fromTimestampOpt = timestampOption("from-timestamp", "Inclusive Kafka record timestamp in ISO 8601 with an explicit UTC offset " +
+                "and at most millisecond precision. Requires --to-timestamp.");
+        toTimestampOpt = timestampOption("to-timestamp", "Exclusive Kafka record timestamp in ISO 8601 with an explicit UTC offset. " +
+                "With --from-timestamp, read a bounded range from --topic and exit.");
         @Deprecated(since = "4.2", forRemoval = true)
         OptionSpec<String> consumerPropertyOpt = parser.accepts("consumer-property", "(DEPRECATED) Consumer config properties in the form key=value. " +
                         "This option will be removed in a future version. Use --command-property instead.")
@@ -162,11 +186,12 @@ public final class ConsoleConsumerOptions extends CommandDefaultOptions {
                 .ofType(String.class);
         resetBeginningOpt = parser.accepts("from-beginning", "If the consumer does not already have an established offset to consume from, " +
                 "start with the earliest message present in the log rather than the latest message.");
-        maxMessagesOpt = parser.accepts("max-messages", "The maximum number of messages to consume before exiting. If not set, consumption is continual.")
+        maxMessagesOpt = parser.accepts("max-messages", "The maximum number of messages to consume before exiting. In timestamp mode, only matching messages count.")
                 .withRequiredArg()
                 .describedAs("num_messages")
                 .ofType(Integer.class);
-        timeoutMsOpt = parser.accepts("timeout-ms", "If specified, exit if no message is available for consumption for the specified interval.")
+        timeoutMsOpt = parser.accepts("timeout-ms", "If specified, exit if no message is available for consumption for the specified interval. " +
+                        "A timestamp range read fails if it stops making progress for this interval.")
                 .withRequiredArg()
                 .describedAs("timeout_ms")
                 .ofType(Long.class);
@@ -205,6 +230,7 @@ public final class ConsoleConsumerOptions extends CommandDefaultOptions {
 
         CommandLineUtils.maybePrintHelpOrVersion(this, "This tool helps to read data from Kafka topics and outputs it to standard output.");
 
+        timestampRange = parseTimestampRange();
         checkRequiredArgs();
         if (options.has(consumerPropertyOpt) && options.has(commandPropertyOpt)) {
             CommandLineUtils.printUsageAndExit(parser, "Options --consumer-property and --command-property cannot be specified together.");
@@ -230,6 +256,52 @@ public final class ConsoleConsumerOptions extends CommandDefaultOptions {
         offset = parseOffset();
         timeoutMs = parseTimeoutMs();
         formatter = buildFormatter();
+    }
+
+    private OptionSpec<String> timestampOption(String name, String description) {
+        return parser.accepts(name, description)
+            .withRequiredArg()
+            .describedAs("timestamp")
+            .ofType(String.class);
+    }
+
+    private Optional<TimestampRange> parseTimestampRange() {
+        boolean hasFrom = options.has(fromTimestampOpt);
+        boolean hasTo = options.has(toTimestampOpt);
+        if (!hasFrom && !hasTo) {
+            return Optional.empty();
+        }
+        if (hasFrom != hasTo) {
+            CommandLineUtils.printUsageAndExit(parser, "Options --from-timestamp and --to-timestamp must be specified together.");
+        }
+        if (options.valuesOf(fromTimestampOpt).size() > 1 || options.valuesOf(toTimestampOpt).size() > 1) {
+            CommandLineUtils.printUsageAndExit(parser, "Options --from-timestamp and --to-timestamp must each be specified once.");
+        }
+        if (!options.has(topicOpt) || options.has(includeOpt) || options.has(offsetOpt) || fromBeginning()) {
+            CommandLineUtils.printUsageAndExit(parser,
+                "Timestamp ranges require --topic and cannot be used with --include, --offset, or --from-beginning.");
+        }
+
+        long from = parseTimestamp(fromTimestampOpt);
+        long to = parseTimestamp(toTimestampOpt);
+        if (from >= to) {
+            CommandLineUtils.printUsageAndExit(parser, "--from-timestamp must be earlier than --to-timestamp.");
+        }
+        return Optional.of(new TimestampRange(from, to));
+    }
+
+    private long parseTimestamp(OptionSpec<String> option) {
+        try {
+            long epochMs = OffsetDateTime.parse(options.valueOf(option), RANGE_TIMESTAMP_FORMAT).toInstant().toEpochMilli();
+            if (epochMs < 0) {
+                throw new DateTimeException("Timestamp precedes the Unix epoch");
+            }
+            return epochMs;
+        } catch (DateTimeException | ArithmeticException e) {
+            CommandLineUtils.printUsageAndExit(parser, "Invalid value for --" + option.options().get(0) +
+                ". Supply an ISO 8601 date-time at or after the Unix epoch with an explicit UTC offset and at most millisecond precision.");
+            return -1;
+        }
     }
 
     private void checkRequiredArgs() {
@@ -264,6 +336,9 @@ public final class ConsoleConsumerOptions extends CommandDefaultOptions {
         if (extraConsumerProps.containsKey(ConsumerConfig.GROUP_ID_CONFIG)) {
             groupIdsProvided.add(extraConsumerProps.getProperty(ConsumerConfig.GROUP_ID_CONFIG));
         }
+        if (timestampRange.isPresent() && !groupIdsProvided.isEmpty()) {
+            CommandLineUtils.printUsageAndExit(parser, "A timestamp range cannot be used with an explicit group ID.");
+        }
         if (groupIdsProvided.size() > 1) {
             CommandLineUtils.printUsageAndExit(parser, "The group ids provided in different places (directly using '--group', "
                     + "via '--consumer-property', or via '--consumer.config') do not match. "
@@ -287,7 +362,11 @@ public final class ConsoleConsumerOptions extends CommandDefaultOptions {
         }
         CommandLineUtils.maybeMergeOptions(consumerProps, ConsumerConfig.ISOLATION_LEVEL_CONFIG, options, isolationLevelOpt);
 
-        if (groupIdsProvided.isEmpty()) {
+        if (timestampRange.isPresent()) {
+            consumerProps.setProperty(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+            consumerProps.setProperty(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, "false");
+            consumerProps.setProperty(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "none");
+        } else if (groupIdsProvided.isEmpty()) {
             consumerProps.put(ConsumerConfig.GROUP_ID_CONFIG, "console-consumer-" + RANDOM.nextInt(100000));
             // By default, avoid unnecessary expansion of the coordinator cache since
             // the auto-generated group and its offsets is not intended to be used again
@@ -405,6 +484,12 @@ public final class ConsoleConsumerOptions extends CommandDefaultOptions {
     long offsetArg() {
         return offset;
     }
+
+    Optional<TimestampRange> timestampRange() {
+        return timestampRange;
+    }
+
+    record TimestampRange(long fromInclusiveMs, long toExclusiveMs) { }
 
     boolean skipMessageOnError() {
         return options.has(skipMessageOnErrorOpt);

@@ -23,12 +23,16 @@ import org.apache.kafka.test.MockDeserializer;
 import org.apache.kafka.tools.ToolsTestUtils;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -69,6 +73,7 @@ public class ConsoleConsumerOptionsTest {
         assertFalse(config.skipMessageOnError());
         assertEquals(-1, config.maxMessages());
         assertEquals(Long.MAX_VALUE, config.timeoutMs());
+        assertTrue(config.timestampRange().isEmpty());
     }
 
     @Test
@@ -84,6 +89,119 @@ public class ConsoleConsumerOptionsTest {
         assertEquals("localhost:9092", config.bootstrapServer());
         assertEquals("includeTest*", config.includedTopicsArg().orElse(""));
         assertTrue(config.fromBeginning());
+    }
+
+    @Test
+    public void shouldAcceptTimestampBoundsWithDifferentOffsets() throws IOException {
+        Exit.setExitProcedure((code, message) -> {
+            throw new IllegalArgumentException(message);
+        });
+        try {
+            ConsoleConsumerOptions config = new ConsoleConsumerOptions(topicArgs(
+                "--from-timestamp", "2026-12-02T19:00:00.123-05:00",
+                "--to-timestamp", "2026-12-03T00:01Z", "--partition", "0"));
+
+            assertEquals(0, config.partitionArg().orElseThrow());
+            assertEquals("false", config.consumerProps().getProperty(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG));
+            ConsoleConsumerOptions.TimestampRange bounds = config.timestampRange().orElseThrow();
+            assertEquals(Instant.parse("2026-12-03T00:00:00.123Z").toEpochMilli(), bounds.fromInclusiveMs());
+            assertEquals(Instant.parse("2026-12-03T00:01:00Z").toEpochMilli(), bounds.toExclusiveMs());
+        } finally {
+            Exit.resetExitProcedure();
+        }
+    }
+
+    @Test
+    public void shouldAcceptTheUnixEpochAndSubsecondBounds() throws IOException {
+        ConsoleConsumerOptions config = new ConsoleConsumerOptions(topicArgs(
+            "--from-timestamp", "1970-01-01T00:00:00Z", "--to-timestamp", "1970-01-01T01:00:00.1+01:00"));
+
+        ConsoleConsumerOptions.TimestampRange bounds = config.timestampRange().orElseThrow();
+        assertEquals(0L, bounds.fromInclusiveMs());
+        assertEquals(100L, bounds.toExclusiveMs());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"--from-timestamp", "--to-timestamp"})
+    public void shouldRejectAnUnpairedTimestampBound(String flag) {
+        assertInvalidTimestampArgs("must be specified together", topicArgs(flag, "2026-12-03T00:00:00Z"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"--from-timestamp", "--to-timestamp"})
+    public void shouldRejectARepeatedTimestampBound(String flag) {
+        assertInvalidTimestampArgs("must each be specified once", rangeArgs(flag, "2026-12-03T05:00:00Z"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"not-a-timestamp", "2026-12-02T19:00:00", "2026-02-30T00:00:00Z",
+        "2026-12-02T19:00:00.Z", "2026-12-02T19:00:00.1234Z", "2026-12-02T19:00:00.1230Z",
+        "1969-12-31T23:59:59.999Z", "2026-12-03T00:00:00+01:99", "+999999999-12-31T23:59:59Z"})
+    public void shouldRejectAnInvalidTimestamp(String timestamp) {
+        assertInvalidTimestampArgs("Invalid value for --from-timestamp",
+            topicArgs("--from-timestamp", timestamp, "--to-timestamp", "2026-12-03T06:00:00Z"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"2026-12-03T00:00:00Z", "2026-12-02T19:00:00-05:00", "2026-12-02T23:59:59Z"})
+    public void shouldRequireTimestampStartToPrecedeEnd(String end) {
+        assertInvalidTimestampArgs("must be earlier than",
+            topicArgs("--from-timestamp", "2026-12-03T00:00:00Z", "--to-timestamp", end));
+    }
+
+    @Test
+    public void shouldRejectTimestampRangeWithOtherStartingOptions() {
+        assertInvalidTimestampArgs("--include", rangeArgs("--include", ".*"));
+        assertInvalidTimestampArgs("--offset", rangeArgs("--partition", "0", "--offset", "0"));
+        assertInvalidTimestampArgs("--from-beginning", rangeArgs("--from-beginning"));
+    }
+
+    @Test
+    public void shouldRejectExplicitGroupsInTimestampMode() throws IOException {
+        File configFile = ToolsTestUtils.tempPropertiesFile(Map.of(ConsumerConfig.GROUP_ID_CONFIG, "demo"));
+
+        assertInvalidTimestampArgs("group ID", rangeArgs("--group", "demo"));
+        assertInvalidTimestampArgs("group ID", rangeArgs("--command-property", "group.id=demo"));
+        assertInvalidTimestampArgs("group ID", rangeArgs("--command-config", configFile.getAbsolutePath()));
+    }
+
+    @Test
+    public void shouldOverrideAutoCommitForTimestampRanges() throws IOException {
+        File configFile = ToolsTestUtils.tempPropertiesFile(Map.of(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "true"));
+        ConsoleConsumerOptions config = new ConsoleConsumerOptions(rangeArgs(
+            "--command-config", configFile.getAbsolutePath(), "--command-property", "enable.auto.commit=true",
+            "--command-property", "auto.offset.reset=latest", "--command-property", "allow.auto.create.topics=true",
+            "--isolation-level", "read_committed"));
+
+        assertEquals("false", config.consumerProps().getProperty(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG));
+        assertEquals("false", config.consumerProps().getProperty(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG));
+        assertEquals("none", config.consumerProps().getProperty(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG));
+        assertEquals("read_committed", config.consumerProps().getProperty(ConsumerConfig.ISOLATION_LEVEL_CONFIG));
+        assertFalse(config.consumerProps().containsKey(ConsumerConfig.GROUP_ID_CONFIG));
+    }
+
+    private static String[] topicArgs(String... extra) {
+        return Stream.concat(Stream.of("--bootstrap-server", "localhost:9092", "--topic", "test"),
+            Stream.of(extra)).toArray(String[]::new);
+    }
+
+    private static String[] rangeArgs(String... extra) {
+        return topicArgs(Stream.concat(Stream.of(
+            "--from-timestamp", "2026-12-03T00:00:00Z", "--to-timestamp", "2026-12-03T06:00:00Z"),
+            Stream.of(extra)).toArray(String[]::new));
+    }
+
+    private static void assertInvalidTimestampArgs(String expectedMessage, String[] args) {
+        Exit.setExitProcedure((code, message) -> {
+            assertEquals(1, code);
+            throw new IllegalArgumentException(message);
+        });
+        try {
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> new ConsoleConsumerOptions(args));
+            assertTrue(error.getMessage().contains(expectedMessage), error::getMessage);
+        } finally {
+            Exit.resetExitProcedure();
+        }
     }
 
     @Test
