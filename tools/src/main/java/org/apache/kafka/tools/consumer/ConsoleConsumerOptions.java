@@ -111,7 +111,8 @@ public final class ConsoleConsumerOptions extends CommandDefaultOptions {
                 .ofType(String.class)
                 .defaultsTo("latest");
         fromTimestampOpt = timestampOption("from-timestamp", "Inclusive Kafka record timestamp in ISO 8601 with an explicit UTC offset " +
-                "and at most millisecond precision. Requires --to-timestamp.");
+                "and at most millisecond precision. Requires --to-timestamp. A timestamp range reads assigned partitions without a " +
+                "consumer group, so auto.offset.reset and enable.auto.commit are ignored.");
         toTimestampOpt = timestampOption("to-timestamp", "Exclusive Kafka record timestamp in ISO 8601 with an explicit UTC offset. " +
                 "With --from-timestamp, read a bounded range from --topic and exit.");
         @Deprecated(since = "4.2", forRemoval = true)
@@ -186,7 +187,8 @@ public final class ConsoleConsumerOptions extends CommandDefaultOptions {
                 .ofType(String.class);
         resetBeginningOpt = parser.accepts("from-beginning", "If the consumer does not already have an established offset to consume from, " +
                 "start with the earliest message present in the log rather than the latest message.");
-        maxMessagesOpt = parser.accepts("max-messages", "The maximum number of messages to consume before exiting. In timestamp mode, only matching messages count.")
+        maxMessagesOpt = parser.accepts("max-messages", "The maximum number of messages to consume before exiting. If not set, consumption is continual. " +
+                        "In timestamp mode, only matching messages count.")
                 .withRequiredArg()
                 .describedAs("num_messages")
                 .ofType(Integer.class);
@@ -299,7 +301,8 @@ public final class ConsoleConsumerOptions extends CommandDefaultOptions {
             return epochMs;
         } catch (DateTimeException | ArithmeticException e) {
             CommandLineUtils.printUsageAndExit(parser, "Invalid value for --" + option.options().get(0) +
-                ". Supply an ISO 8601 date-time at or after the Unix epoch with an explicit UTC offset and at most millisecond precision.");
+                ". Supply an ISO 8601 date-time at or after the Unix epoch with an explicit UTC offset (for example, " +
+                "add Z for UTC: 2026-12-03T00:00:00Z) and at most millisecond precision.");
             return -1;
         }
     }
@@ -337,7 +340,8 @@ public final class ConsoleConsumerOptions extends CommandDefaultOptions {
             groupIdsProvided.add(extraConsumerProps.getProperty(ConsumerConfig.GROUP_ID_CONFIG));
         }
         if (timestampRange.isPresent() && !groupIdsProvided.isEmpty()) {
-            CommandLineUtils.printUsageAndExit(parser, "A timestamp range cannot be used with an explicit group ID.");
+            CommandLineUtils.printUsageAndExit(parser, "A timestamp range cannot be used with an explicit group ID, " +
+                "because it reads assigned partitions and never commits offsets.");
         }
         if (groupIdsProvided.size() > 1) {
             CommandLineUtils.printUsageAndExit(parser, "The group ids provided in different places (directly using '--group', "

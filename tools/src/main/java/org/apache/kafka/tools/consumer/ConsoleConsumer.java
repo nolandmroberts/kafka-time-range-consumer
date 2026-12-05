@@ -116,6 +116,10 @@ public class ConsoleConsumer {
                 // Consumer will be closed
                 return;
             }
+            if (msg == null) {
+                // A timestamp range read has reached the end of the range
+                return;
+            }
             messageCount += 1;
             try {
                 formatter.writeTo(new ConsumerRecord<>(msg.topic(), msg.partition(), msg.offset(), msg.timestamp(), msg.timestampType(),
@@ -149,8 +153,8 @@ public class ConsoleConsumer {
     }
 
     static void maybePrintConsumerProtocolMessage(ConsoleConsumerOptions opts) {
-        // Skip if using manual partition assignment used (--partition)
-        if (opts.partitionArg().isPresent()) {
+        // Skip if using manual partition assignment (--partition or a timestamp range)
+        if (opts.partitionArg().isPresent() || opts.timestampRange().isPresent()) {
             return;
         }
         String protocol = (String) opts.consumerProps().get(ConsumerConfig.GROUP_PROTOCOL_CONFIG);
@@ -166,6 +170,8 @@ public class ConsoleConsumer {
         final Time time = Time.SYSTEM;
         final long timeoutMs;
         final Consumer<byte[], byte[]> consumer;
+        /** Set only for a --from-timestamp/--to-timestamp read. */
+        final TimestampRangeReader rangeReader;
 
         Iterator<ConsumerRecord<byte[], byte[]>> recordIter = Collections.emptyIterator();
 
@@ -173,7 +179,14 @@ public class ConsoleConsumer {
             this.consumer = consumer;
             timeoutMs = opts.timeoutMs();
             Optional<String> topic = opts.topicArg();
+            Optional<ConsoleConsumerOptions.TimestampRange> range = opts.timestampRange();
 
+            if (range.isPresent()) {
+                // Options validation guarantees --topic is set in timestamp range mode
+                rangeReader = new TimestampRangeReader(consumer, topic.get(), opts.partitionArg(), range.get(), timeoutMs, time);
+                return;
+            }
+            rangeReader = null;
             if (topic.isPresent()) {
                 if (opts.partitionArg().isPresent()) {
                     seek(topic.get(), opts.partitionArg().getAsInt(), opts.offsetArg());
@@ -208,7 +221,13 @@ public class ConsoleConsumer {
             smallestUnconsumedOffsets.forEach(consumer::seek);
         }
 
+        /**
+         * Returns the next record. In timestamp range mode, returns {@code null} once the range has been read.
+         */
         ConsumerRecord<byte[], byte[]> receive() {
+            if (rangeReader != null) {
+                return rangeReader.next();
+            }
             long startTimeMs = time.milliseconds();
             while (!recordIter.hasNext()) {
                 recordIter = consumer.poll(Duration.ofMillis(timeoutMs)).iterator();

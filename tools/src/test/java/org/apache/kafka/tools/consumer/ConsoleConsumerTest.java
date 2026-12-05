@@ -27,6 +27,8 @@ import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.MessageFormatter;
+import org.apache.kafka.common.Node;
+import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.internals.Topic;
@@ -70,6 +72,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 import static org.apache.kafka.clients.CommonClientConfigs.BOOTSTRAP_SERVERS_CONFIG;
@@ -94,8 +97,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -184,6 +189,48 @@ public class ConsoleConsumerTest {
 
         verify(formatter, times(maxMessages)).writeTo(any(), any());
         consumer.cleanup();
+    }
+
+    @Test
+    public void shouldStopWhenTimestampRangeIsExhausted() {
+        ConsoleConsumer.ConsumerWrapper consumer = mock(ConsoleConsumer.ConsumerWrapper.class);
+        MessageFormatter formatter = mock(MessageFormatter.class);
+        ConsumerRecord<byte[], byte[]> record = new ConsumerRecord<>("foo", 1, 1, new byte[0], new byte[0]);
+        // The wrapper returns null once a timestamp range has been read
+        when(consumer.receive()).thenReturn(record, record, null);
+
+        ConsoleConsumer.process(-1, formatter, consumer, System.out, false);
+
+        assertEquals(2, ConsoleConsumer.messageCount);
+        verify(formatter, times(2)).writeTo(any(), any());
+    }
+
+    @Test
+    public void shouldUseManualAssignmentForTimestampRange() throws IOException {
+        @SuppressWarnings("unchecked")
+        Consumer<byte[], byte[]> mockConsumer = mock(Consumer.class);
+        TopicPartition tp = new TopicPartition("test", 0);
+        when(mockConsumer.partitionsFor("test"))
+            .thenReturn(List.of(new PartitionInfo("test", 0, Node.noNode(), new Node[0], new Node[0])));
+        when(mockConsumer.endOffsets(List.of(tp))).thenReturn(Map.of(tp, 0L));
+        // No record at or after --from-timestamp
+        when(mockConsumer.offsetsForTimes(any())).thenReturn(new HashMap<>());
+
+        String[] args = new String[]{
+            "--bootstrap-server", "localhost:9092",
+            "--topic", "test",
+            "--from-timestamp", "2026-12-03T00:00:00Z",
+            "--to-timestamp", "2026-12-03T06:00:00Z"
+        };
+
+        ConsoleConsumer.ConsumerWrapper consumer = new ConsoleConsumer.ConsumerWrapper(
+            new ConsoleConsumerOptions(args),
+            mockConsumer
+        );
+
+        assertNull(consumer.receive());
+        verify(mockConsumer).assign(Set.of());
+        verify(mockConsumer, never()).subscribe(anyCollection());
     }
 
     @Test
